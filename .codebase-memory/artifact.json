@@ -1,11 +1,11 @@
 {
     "schema_version": 1,
-    "commit": "b75a3dfcfaa1a6683e2de3eea68aa186f75ddc2e",
-    "indexed_at": "2026-12-02T07:22:14Z",
+    "commit": "a649a4d48abeaaf80ee5fed383daa1ef28d34284",
+    "indexed_at": "2026-12-02T07:26:44Z",
     "project": "home-gifto-Desktop-Projects-blender_project",
-    "nodes": 281,
-    "edges": 1006,
+    "nodes": 291,
+    "edges": 1016,
     "original_size": 3014656,
-    "compressed_size": 481090,
+    "compressed_size": 482779,
     "compression_level": 3
 }
