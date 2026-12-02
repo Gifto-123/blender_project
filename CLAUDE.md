@@ -9,6 +9,12 @@
 - Treat `Voiceovers/.json file` as word-level narration timing. Ask for the audio path if it is not supplied.
 - Do not inspect `.blend` internals unless the current phase requires the camera rig.
 
+## Codebase-memory rule
+- Use `codebase-memory-mcp` for code discovery and understanding. If this project is not indexed or its index is stale, run `index_repository` first.
+- Prefer this order: `search_graph` for symbols, `trace_path` for callers/callees and impact, `get_code_snippet` for source, `query_graph` for complex relationships, and `get_architecture` for project structure.
+- Use `search_code` or `rg` only for string literals, configuration/non-code files, or when the graph does not provide enough information.
+- Do not use broad grep/glob searches as the first step when looking for code definitions or relationships.
+
 ## Project plan
 1. **Inputs:** validate narration audio, word timestamps, camera rig, city, and selected/custom character.
 2. **Scene build:** create/update the Blender 5.x scene, materials, characters, actions, camera, lighting, and timing.
