@@ -134,7 +134,86 @@ Keep an approval log at the bottom (phase, date, what was approved).
 - Never guess missing inputs; ask one concise question.
 
 ## 14. Active video plan: `sam`
-Status: not yet written. Phase 0 fills this section (JSON analysis summary, sentence map, scenes/shots/camera/character actions, captions, SFX, mix, frame timing, validation, delivery). Keep it limited to this video.
+Status: Phase 0 written (JSON analysis done by full manual read of `Voiceovers/sam.json`; `tools/analyze_narration.py` prints the confirmed figures). Items marked **[RECONCILE]** must be matched to `master_city.py` / `roblox_characters.py` / the camera rig in Phase 1; they were not read for this plan. Frame numbers use `frame = 1 + round(t * 30)` and are the expected values; the script's output is authoritative.
+
+### 14.1 JSON analysis
+- whisper.cpp, `ggml-medium.en`, English. One `transcription[]` entry per word; times in `offsets` (ms). Token `p` is the only confidence signal; `t_dtw` is always -1, so token timing is approximate (+/-100-200 ms).
+- About 119 words, 13 sentences. Last spoken token ends at 36,110 ms (36,160 ms including the final segment marker); last word "more" ends at 35,960 ms. Pace is about 3.3 words/s (~198 wpm), which is brisk.
+- `sam.mp3` is 958,193 bytes (at most ~212 kbps for 36 s). Real duration is measured by the Phase 0 script; any tail silence is reported.
+- Decoder window restart at 28,440 ms (empty `[_BEG_]` entry): filtered; there is no real pause between sentences 10 and 11.
+- Word start differs from segment start for " He" (5,160 vs 5,200 ms) and " Because" (33,120 vs 33,160 ms): use token times for captions, first-word start for scene cuts.
+- Zero-duration words: "it" (28,240), "of" (30,450), "it" (30,540). Very short words (" a" 20 ms, " he" 10 ms) get the 80 ms minimum, clamped to the next word start.
+- Low-confidence words (p < 0.8): first "$1,000" (p 0.70/0.73, 850 ms), "in" (0.55, 6,590 ms), first "lifestyle" (0.63, 22,580 ms), second "paycheck" (0.76, 20,900 ms).
+- Suspected transcription error: "in lives comfortably" is probably "and lives comfortably". Caption-only override `in` -> `and` at 6,590 ms (Decision #5 pending).
+- Multi-token words: `$1,000`, `$3,000` (4 tokens each), "Bigger", contractions. Each is one caption word; the pop animation triggers on the `$` token start.
+
+### 14.2 Sentence map and pauses (pause = gap from last word end to the sentence's final punctuation, approx.)
+| # | Start-end (s) | Pause | Text |
+|---|---------------|-------|------|
+| 1 | 0.04-4.16 | 0.52 | Imagine getting a $1,000 raise, but somehow having less money than before. |
+| 2 | 4.16-5.15 | 0.45 | Meet Sam. |
+| 3 | 5.20-8.76 | 0.40 | He earns $3,000 a month in lives comfortably, then he gets promoted. |
+| 4 | 8.76-11.74 | 0.46 | Instead of saving the extra money, he upgrades everything. |
+| 5 | 11.74-14.20 | 0.36 | Bigger house, newer car, expensive restaurants. |
+| 6 | 14.20-17.96 | 0.48 | His income increased by $1,000, but so did his monthly spending. |
+| 7 | 17.96-21.86 | 0.59 | Six months later, he's earning more than ever, but he's still living paycheck to paycheck. |
+| 8 | 21.86-23.86 | 0.39 | This is called lifestyle inflation. |
+| 9 | 23.86-25.24 | 0.35 | And here's the dangerous part. |
+| 10 | 25.24-28.44 | 0.20 | Every time your income increases, your expectations can increase with it. |
+| 11 | 28.46-30.80 | 0.26 | The trick, when you get a raise, don't spend all of it. |
+| 12 | 30.80-33.12 | 0.20 | Increase your savings before increasing your lifestyle. |
+| 13 | 33.16-36.11 | 0.15 | Because getting richer isn't just about earning more, it's about keeping more. |
+
+### 14.3 Frame timing
+- 1080x1920, 30 fps, `start_frame` 1, tail 0.5 s after the last token. Expected `frame_end` = 1099 (video about 36.6 s, under the 60 s limit).
+- Audio: `Voiceovers/sam.mp3` as a sound strip at frame 1, no offset, 48 kHz project rate.
+- All cut, caption and SFX frames come from `build/sam_words.json`; nothing is typed by hand.
+
+### 14.4 Scenes, shots, camera beats, character actions
+Frame ranges are first-word start to next scene start. Times are word starts in seconds. Locations and animation names are **[RECONCILE]**.
+1. **Hook, f1-126 (0.04-4.16 s).** 1A (to 2.07): close-up of an empty hand/desk; "$1,000" (0.85) pops as 3D text; slow push-in. 1B (2.07-4.16): cut on "but" (2.07) to a shrinking wallet; dolly-out on "less money" (2.72); hold through the 0.5 s pause.
+2. **Meet Sam, f126-157 (4.16-5.20 s).** Hard cut to Sam, full body, city street. Whip-pan to him at 4.16; name tag pops on "Sam" (4.56). Wave or idle.
+3. **The raise, f157-264 (5.20-8.76 s).** Sam at an office/cafe desk. "$3,000" (5.55): counter ticks up. "comfortably" (7.02): relaxed idle, slow orbit. "promoted" (8.12): celebration action on the word start.
+4. **The upgrades, f264-427 (8.76-14.20 s).** "upgrades" (10.53): Sam walks forward, short push. Montage cuts on word starts: house at 11.74 ("Bigger"), car at 12.42 ("newer"), restaurant at 12.95 ("expensive"); slow push or truck in each.
+5. **Income vs spending, f427-540 (14.20-17.96 s).** Split frame or two shots: green "+$1,000" bar rises at 15.33; red spending bar rises to match at "monthly" (16.90). Static camera with slight push; Sam shrugs at 17.48.
+6. **Paycheck to paycheck, f540-657 (17.96-21.86 s).** "Six months later" (17.96): time-skip title card/wipe. "earning more than ever" (18.80-19.67): Sam confident in a nicer setting. "but" (19.67): mood drop, dolly-out. "paycheck to paycheck" (20.40-21.86): Sam checks an empty wallet; slow push-in on his face.
+7. **Lifestyle inflation, f657-758 (21.86-25.24 s).** "lifestyle inflation" (22.58): large title text on an inflating balloon/scale. "dangerous part" (24.42): red-tinted warning, 3-4 frame low-amplitude camera shake.
+8. **Expectations, f758-855 (25.24-28.44 s).** Up-arrow rises on "income increases" (25.86); a higher "expectations" bar rises on "expectations can increase" (26.86); camera tilts up.
+9. **The trick, f855-996 (28.46-33.16 s).** "trick" (28.58): Sam turns to camera. "raise" (29.42): coin/chime. "don't spend all of it" (29.75-30.80): Sam pushes a stack of cash away. "Increase your savings" (30.80): coins drop into a jar (fill animation). "before increasing your lifestyle" (31.68): slow pull-back from the jar.
+10. **Takeaway, f996-1084 (33.16-36.11 s), hold to f1099.** "richer" (33.72): Sam stands next to a full jar. "keeping more" (35.49): push-in on Sam smiling with the jar; hold the final frame through the tail.
+
+### 14.5 Captions
+- Burned in from `sam_words.json` per section 4; emphasis words: `$1,000`, `$3,000`, `raise`, `less`, `promoted`, `everything`, `spending`, `paycheck`, `lifestyle inflation`, `dangerous`, `expectations`, `savings`, `keeping more`.
+- Safe-zone box for 1080x1920: x 60-900 px, y 700-1450 px (top ~200 px, bottom ~340 px, right ~150 px reserved).
+- Also export `sam.srt` and `sam.vtt` using the same chunks and overrides.
+
+### 14.6 SFX (placeholders; assets to be supplied or sourced royalty-free, credits in `assets/CREDITS.md`)
+| Time (s) | Cue |
+|----------|-----|
+| 0.85 | soft cash register ("$1,000") |
+| 2.07 | downward swoosh / record scratch ("but") |
+| 4.56 | pop ("Sam") |
+| 5.55 | cash register ("$3,000") |
+| 8.12 | level-up chime ("promoted") |
+| 10.53, 11.74, 12.42, 12.95 | whooshes (walk and cuts) |
+| 15.33 | cash register (+$1,000) |
+| 16.90 | negative buzz (spending) |
+| 17.96 | clock tick / time whoosh |
+| 19.67 | mood-drop thud |
+| 20.90 | single coin / empty-wallet flutter |
+| 22.58 | impact hit ("lifestyle") |
+| 24.42 | warning sting ("dangerous") |
+| 26.18 | short riser ("increases") |
+| 29.42 | chime ("raise") |
+| 30.80-31.68 | three coin drops into the jar |
+| 35.49 | success chime ("keeping more") |
+
+### 14.7 Audio mix
+Per section 4: narration about -14 LUFS, true peak <= -1 dBTP; SFX 6-10 dB below narration peak and not masking any word's first 100 ms; no music bed unless supplied (Decision #4); 0.5 s tail; stereo 48 kHz.
+
+### 14.8 Validation and delivery
+- Validation: section 11, plus the Phase 0 script's `PHASE0: PASS` on the real `sam.json` and `sam.mp3` (word count about 119, 13 sentences, audio at least as long as the narration).
+- Delivery: section 12 package in `renders/sam/`; preview 540x960 first.
 
 ## 15. Decisions and assumptions register
 | # | Decision | Value | Status |
