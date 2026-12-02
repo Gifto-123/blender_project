@@ -1,0 +1,33 @@
+# Blender Short-Video Project Rules
+
+## Scope and minimal reading
+- Work only on this Blender 5.x YouTube Short pipeline.
+- Read only the files needed for the current phase; do not load the whole project.
+- Existing source of truth: `master_city/master_city.py`, `character-kit/roblox_characters.py`, `Voiceovers/sam.json`, and `camera_rig/camera_rig.blend`.
+- Before any implementation, deeply analyze `Voiceovers/.json file`: schema, duration, word/token timestamps, pauses, confidence, transcript structure, and timing edge cases.
+- Write the complete execution plan derived from that JSON analysis into `CLAUDE.md` before editing scripts or the Blender scene; include scenes, shots, camera beats, character actions, captions, SFX, audio mix, frame timing, validation, and delivery steps.
+- Treat `Voiceovers/.json file` as word-level narration timing. Ask for the audio path if it is not supplied.
+- Do not inspect `.blend` internals unless the current phase requires the camera rig.
+
+## Project plan
+1. **Inputs:** validate narration audio, word timestamps, camera rig, city, and selected/custom character.
+2. **Scene build:** create/update the Blender 5.x scene, materials, characters, actions, camera, lighting, and timing.
+3. **Render readiness:** validate frame rate, vertical resolution, audio sync, camera framing, missing assets, and Python errors.
+4. **Delivery:** render a short preview, fix issues, then render the final upload-ready package and document settings.
+
+## Phased execution and approvals
+- Work on one phase at a time; never silently start the next phase.
+- Before each phase, state its goal, exact files to read/edit, inputs, and acceptance checks.
+- Every phase must hand over a runnable Blender 5.x Python script or a clearly updated test script, with exact Blender run steps and expected results.
+- After each phase, run the smallest relevant validation, mark the phase complete (or blocked), and update `PROGRESS.md` before stopping.
+- `PROGRESS.md` must record: phase, status, files changed, script handoff path, Blender test command/steps, validation result, known issues, next phase, and approval state.
+- Stop after recording a completed phase and wait for user approval before continuing; if blocked, ask one concise question.
+- On startup, read `CLAUDE.md` and only `PROGRESS.md` plus files listed for the active phase; resume from the first incomplete phase.
+
+## Implementation quality
+- Produce clean, deterministic, idempotent Blender 5.x Python; avoid hidden state, arbitrary delays, and destructive overwrites.
+- Keep paths configurable, preserve supplied templates, and fail clearly when an input is missing or invalid.
+- Do not mark a phase complete unless its handoff script is syntactically valid, safe to run in Blender 5.x, and ready for the user to test.
+- “Upload-ready” includes the vertical video, synchronized narration, balanced SFX, burned-in or separately exported captions/subtitles, correct audio mix, thumbnail/metadata notes, and final export settings.
+- The final scene must open, play, render, and export as a vertical YouTube Short with narration synchronized to word timestamps.
+- Never claim render-ready until the script has been run in Blender 5.x and the required checks pass.

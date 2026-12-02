@@ -1,0 +1,705 @@
+"""
+Viral "In this town..." Shorts camera rig v4 for the eco-city diorama  -  Blender 4.x / 5.x
+RUN ORDER: 1) run the eco_city_diorama_doors script   2) run this script (it replaces any earlier rig).
+
+NEW IN v4  (uses the doors, windows and interiors of houses 1-3)
+    Shot_12  Door approach ........ street -> front gate -> the front door of house 1 swings OPEN
+    Shot_13  Walk-in POV .......... through that door, across the living room, through the interior doorway,
+                                    ends on the bedroom (house 1)
+    Shot_14  Window push-in ....... camera glides over the sidewalk, THROUGH the glass of house 3's front window
+                                    and into the living room / kitchen
+    Shot_15  Door reveal (inside) . inside house 2, the front door is CLOSED; it swings open and the camera
+                                    pushes to the doorway and looks out at the street
+  Doors are animated through the custom property ["open_deg"] on House_NN_Door (0 closed .. 90 wide open).
+  House sizes are read from custom properties stored on the door objects (the diorama script writes them);
+  if they are missing the rig falls back to approximate values.
+
+CHECKLIST COVERAGE (unchanged from v3)
+  Opening & hook
+    [x] Swoop / drone dive-in ........ Shot_01
+    [x] Slow establishing orbit ...... Shot_02
+  Street & character
+    [x] OTS / third-person follow .... Shot_03 (+ Shots 06-09 over-the-shoulder conversations)
+    [x] First-person POV + shake ..... Shot_04
+    [x] Lateral tracking / parallax .. Shot_05
+  Twist & tension
+    [x] Dolly zoom (vertigo) ......... Shot_16
+    [x] Fast whip-pan ................ Shot_17
+    [x] Low-angle looming tilt ....... Shot_18 (figure) + Shot_19 (turbine)
+  Extras: prop-to-prop tour, dollhouse cutaway, reveal.
+
+Cameras are clamped inside CITY_BOUNDS. Frame numbers are assigned automatically, shot after shot.
+"""
+import bpy
+import bmesh
+import math
+import random
+
+scene = bpy.context.scene
+random.seed(7)
+
+# ----------------------------------------------------------------------------
+# SETTINGS
+# ----------------------------------------------------------------------------
+CITY_BOUNDS = dict(x=(3.0, 97.0), y=(3.0, 67.0), z=(0.7, 55.0))   # cameras never leave this box
+TARGET_BOUNDS = dict(x=(0.0, 100.0), y=(0.0, 70.0), z=(0.0, 60.0))
+CHAR_SCALE = 1.05            # character height ~1.1 m (doors in the diorama are ~1.3 m)
+WALK_PERIOD = 20             # frames per full walk cycle
+TOUR_MOVE, TOUR_HOLD = 16, 6 # prop tour: frames travelling / frames resting on a prop
+WHIP_FRAMES = 6              # 0.2 s at 30 fps
+USE_MOTION_BLUR = True       # helps the whip-pan; turn off for faster renders
+DOOR_REST_DEG = 75.0         # door angle outside the door shots (match DOOR_OPEN_DEG in the diorama script)
+
+scene.render.resolution_x, scene.render.resolution_y = 1080, 1920
+scene.render.resolution_percentage = 100
+scene.render.fps = 30
+scene.frame_start = 1
+
+if USE_MOTION_BLUR:
+    for owner, attr in ((scene.render, 'use_motion_blur'), (scene.eevee, 'use_motion_blur')):
+        try:
+            setattr(owner, attr, True)
+        except Exception:
+            pass
+
+# ----------------------------------------------------------------------------
+# CLEAN UP PREVIOUS RUNS
+# ----------------------------------------------------------------------------
+for ob in list(bpy.data.objects):
+    if ob.name.startswith(('Shot_', 'Char_', 'Camera', 'CamTarget')):
+        bpy.data.objects.remove(ob, do_unlink=True)
+for m in list(scene.timeline_markers):
+    scene.timeline_markers.remove(m)
+for hid in (1, 2, 3, 4, 5, 6):                         # drop old door keyframes (keep the open_deg driver)
+    d = bpy.data.objects.get('House_%02d_Door' % hid)
+    if d is not None:
+        if d.animation_data:
+            d.animation_data.action = None
+        if 'open_deg' in d.keys():
+            d['open_deg'] = DOOR_REST_DEG
+    t = bpy.data.objects.get('House_%02d_Top' % hid)
+    if t is not None and t.animation_data:
+        t.animation_data.action = None
+
+
+def get_coll(name):
+    c = bpy.data.collections.get(name)
+    if c is None:
+        c = bpy.data.collections.new(name)
+    if c.name not in scene.collection.children:
+        scene.collection.children.link(c)
+    return c
+
+
+RIG = get_coll('Shorts_Cameras')
+CHARS = get_coll('Shorts_Characters')
+edit_prefs = bpy.context.preferences.edit
+
+
+# ----------------------------------------------------------------------------
+# CHARACTERS  (low-poly people, front = local +Y, feet at the origin)
+# ----------------------------------------------------------------------------
+def get_mat(name, rgb, rough=0.7, glow=0.0):
+    m = bpy.data.materials.get(name)
+    if m:
+        return m
+    m = bpy.data.materials.new(name)
+    try:
+        m.use_nodes = True
+    except Exception:
+        pass
+    if m.node_tree:
+        b = m.node_tree.nodes.get('Principled BSDF')
+        if b:
+            b.inputs['Base Color'].default_value = (rgb[0], rgb[1], rgb[2], 1.0)
+            b.inputs['Roughness'].default_value = rough
+            if glow > 0:
+                for k in ('Emission Color', 'Emission'):
+                    if k in b.inputs:
+                        b.inputs[k].default_value = (rgb[0], rgb[1], rgb[2], 1.0)
+                        break
+                if 'Emission Strength' in b.inputs:
+                    b.inputs['Emission Strength'].default_value = glow
+    m.diffuse_color = (rgb[0], rgb[1], rgb[2], 1.0)
+    return m
+
+
+def _add_boxes(bm, slots, boxes, pivot=(0, 0, 0)):
+    for mat, c, s in boxes:
+        r = bmesh.ops.create_cube(bm, size=1.0)
+        v = r['verts']
+        bmesh.ops.scale(bm, vec=s, verts=v)
+        bmesh.ops.translate(bm, verts=v, vec=(c[0] - pivot[0], c[1] - pivot[1], c[2] - pivot[2]))
+        if mat not in slots:
+            slots.append(mat)
+        idx = slots.index(mat)
+        for f in {f for vv in v for f in vv.link_faces}:
+            f.material_index = idx
+
+
+def _mesh_from(bm, slots, name):
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    for m in slots:
+        me.materials.append(m)
+    return me
+
+
+def _palette(key, skin, hair, shirt, pants, eyes=None):
+    return dict(
+        skin=get_mat('char_skin_%s' % key, skin),
+        hair=get_mat('char_hair_%s' % key, hair, 0.9),
+        shirt=get_mat('char_shirt_%s' % key, shirt),
+        pants=get_mat('char_pants_%s' % key, pants),
+        dark=get_mat('char_dark', (0.04, 0.04, 0.05), 0.5),
+        eye=(get_mat('char_eyes_glow_%s' % key, eyes, 0.3, glow=6.0) if eyes
+             else get_mat('char_dark', (0.04, 0.04, 0.05), 0.5)))
+
+
+def _head_and_torso(P):
+    boxes = [(P['shirt'], (0, 0, 0.60), (0.40, 0.21, 0.36)),                 # torso
+             (P['skin'], (0, 0, 0.89), (0.25, 0.24, 0.22)),                  # head
+             (P['hair'], (0, -0.01, 1.01), (0.27, 0.26, 0.07)),              # hair top
+             (P['hair'], (0, -0.105, 0.92), (0.27, 0.05, 0.18))]             # hair back
+    for sx in (-1, 1):
+        boxes.append((P['eye'], (sx * 0.06, 0.125, 0.91), (0.04, 0.02, 0.04)))
+    return boxes
+
+
+def build_character(key, pos, heading_deg, skin, hair, shirt, pants, scale=CHAR_SCALE, eyes=None):
+    """Static one-piece character."""
+    P = _palette(key, skin, hair, shirt, pants, eyes)
+    bm, slots = bmesh.new(), []
+    boxes = _head_and_torso(P)
+    for sx in (-1, 1):
+        boxes += [(P['dark'], (sx * 0.085, 0.03, 0.025), (0.13, 0.20, 0.05)),     # shoes
+                  (P['pants'], (sx * 0.085, 0.0, 0.235), (0.13, 0.13, 0.37)),     # legs
+                  (P['shirt'], (sx * 0.26, 0.0, 0.60), (0.10, 0.13, 0.32)),       # arms
+                  (P['skin'], (sx * 0.26, 0.0, 0.40), (0.09, 0.11, 0.08))]        # hands
+    _add_boxes(bm, slots, boxes)
+    ob = bpy.data.objects.new('Char_' + key, _mesh_from(bm, slots, 'Char_' + key))
+    ob.location = pos
+    ob.rotation_euler = (0, 0, math.radians(heading_deg))
+    ob.scale = (scale,) * 3
+    CHARS.objects.link(ob)
+    return dict(pos=pos, heading=heading_deg, scale=scale)
+
+
+def build_walker(key, p0, p1, f0, f1, skin, hair, shirt, pants):
+    """Character with separate legs / arms. Walks in a straight line p0 -> p1 between frames f0..f1,
+    swinging limbs and bobbing; stands still before and after."""
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    heading = math.degrees(math.atan2(-dx, dy))          # forward = (-sin h, cos h)
+    P = _palette(key, skin, hair, shirt, pants)
+
+    root = bpy.data.objects.new('Char_' + key, None)
+    root.empty_display_type = 'PLAIN_AXES'
+    root.empty_display_size = 0.3
+    root.rotation_euler = (0, 0, math.radians(heading))
+    root.scale = (CHAR_SCALE,) * 3
+    root.location = p0
+    CHARS.objects.link(root)
+
+    def part(name, boxes, pivot):
+        bm, slots = bmesh.new(), []
+        _add_boxes(bm, slots, boxes, pivot)
+        ob = bpy.data.objects.new('Char_%s_%s' % (key, name), _mesh_from(bm, slots, 'Char_%s_%s' % (key, name)))
+        ob.parent = root
+        ob.location = pivot
+        CHARS.objects.link(ob)
+        return ob
+
+    body = part('body', _head_and_torso(P), (0, 0, 0))
+    legs, arms = {}, {}
+    for sx in (-1, 1):
+        legs[sx] = part('leg%+d' % sx, [(P['pants'], (sx * 0.085, 0.0, 0.235), (0.13, 0.13, 0.37)),
+                                        (P['dark'], (sx * 0.085, 0.03, 0.025), (0.13, 0.20, 0.05))],
+                        (sx * 0.085, 0, 0.42))
+        arms[sx] = part('arm%+d' % sx, [(P['shirt'], (sx * 0.26, 0.0, 0.60), (0.10, 0.13, 0.32)),
+                                        (P['skin'], (sx * 0.26, 0.0, 0.40), (0.09, 0.11, 0.08))],
+                        (sx * 0.26, 0, 0.76))
+
+    old = edit_prefs.keyframe_new_interpolation_type
+    edit_prefs.keyframe_new_interpolation_type = 'LINEAR'
+    root.location = p0
+    root.keyframe_insert('location', frame=f0)
+    root.location = p1
+    root.keyframe_insert('location', frame=f1)
+    edit_prefs.keyframe_new_interpolation_type = 'BEZIER'
+    for f in list(range(f0, f1 + 1, 2)) + [f1 + 6]:     # last key = back to a standing pose
+        walking = f <= f1
+        ph = 2 * math.pi * (f - f0) / WALK_PERIOD
+        s = math.sin(ph) if walking else 0.0
+        for sx in (-1, 1):
+            legs[sx].rotation_euler.x = -sx * 0.6 * s
+            legs[sx].keyframe_insert('rotation_euler', index=0, frame=f)
+            arms[sx].rotation_euler.x = sx * 0.5 * s
+            arms[sx].keyframe_insert('rotation_euler', index=0, frame=f)
+        body.location.z = 0.02 * abs(math.cos(ph)) if walking else 0.0
+        body.keyframe_insert('location', index=2, frame=f)
+    edit_prefs.keyframe_new_interpolation_type = old
+    return dict(pos=p0, heading=heading, scale=CHAR_SCALE)
+
+
+# heading: 0 = facing +Y (north), -90 = facing +X (east), 90 = facing -X (west), 180 = facing -Y (south)
+PEOPLE = {
+    # bank plaza
+    'mia': build_character('mia', (28.6, 9.5, 0.23), -90, (0.95, 0.76, 0.62), (0.15, 0.08, 0.05),
+                           (0.90, 0.25, 0.30), (0.15, 0.20, 0.40)),
+    'leo': build_character('leo', (31.0, 9.5, 0.23), 90, (0.55, 0.36, 0.25), (0.05, 0.05, 0.05),
+                           (0.20, 0.50, 0.85), (0.25, 0.25, 0.28)),
+    # hospital lobby
+    'nurse': build_character('nurse', (33.4, 51.1, 0.21), 0, (0.90, 0.70, 0.55), (0.50, 0.30, 0.10),
+                             (0.30, 0.75, 0.80), (0.90, 0.90, 0.92)),
+    'patient': build_character('patient', (33.4, 52.6, 0.18), 180, (0.45, 0.30, 0.20), (0.04, 0.04, 0.04),
+                               (0.95, 0.75, 0.20), (0.30, 0.30, 0.35)),
+    # supermarket sidewalk
+    'sam': build_character('sam', (60.8, 49.2, 0.0), -90, (0.85, 0.62, 0.48), (0.35, 0.20, 0.08),
+                           (0.55, 0.30, 0.75), (0.20, 0.30, 0.20)),
+    'ana': build_character('ana', (63.2, 49.2, 0.0), 90, (0.98, 0.82, 0.70), (0.85, 0.65, 0.25),
+                           (0.95, 0.45, 0.15), (0.20, 0.22, 0.45)),
+    # twist pair: Noah (east sidewalk) and the tall dark figure across the street (west sidewalk)
+    'noah': build_character('noah', (21.15, 51.3, 0.0), 90, (0.80, 0.58, 0.44), (0.10, 0.07, 0.04),
+                            (0.85, 0.85, 0.20), (0.18, 0.25, 0.45)),
+    'stranger': build_character('stranger', (16.9, 51.3, 0.0), -90, (0.06, 0.06, 0.07), (0.02, 0.02, 0.02),
+                                (0.03, 0.03, 0.04), (0.03, 0.03, 0.04), scale=2.4, eyes=(1.0, 0.85, 0.4)),
+}
+
+
+# ----------------------------------------------------------------------------
+# HOUSE REFERENCES  (doors / windows / interiors of the furnished houses)
+#   Local lot frame: x along the street, y front (-) -> back (+). pt() converts it to world coordinates.
+#   Geometry is read from custom properties on House_NN_Door (written by the diorama script).
+# ----------------------------------------------------------------------------
+HOUSE_FALLBACK = {
+    1: dict(lot_cx=12.25, lot_cy=30.99, lot_rz=math.pi / 2, house_w=3.15, house_d=2.95, house_yf=-2.2, house_dx=-0.68),
+    2: dict(lot_cx=12.25, lot_cy=35.37, lot_rz=math.pi / 2, house_w=3.15, house_d=2.95, house_yf=-2.2, house_dx=0.68),
+    3: dict(lot_cx=12.25, lot_cy=43.06, lot_rz=math.pi / 2, house_w=3.15, house_d=2.95, house_yf=-2.2, house_dx=-0.68),
+}
+FLOOR_Z = 0.525                   # finished floor level inside the houses
+
+
+class HouseRef:
+    def __init__(self, hid):
+        self.id = hid
+        ob = bpy.data.objects.get('House_%02d_Door' % hid)
+        if ob is not None and 'lot_cx' in ob.keys():
+            g = lambda k: float(ob[k])
+        else:
+            print('House_%02d_Door geometry not found - using approximate values (re-run the diorama script)' % hid)
+            fb = HOUSE_FALLBACK[hid]
+            g = lambda k: fb[k]
+        self.cx, self.cy, self.rz = g('lot_cx'), g('lot_cy'), g('lot_rz')
+        self.w, self.d, self.yf, self.dx = g('house_w'), g('house_d'), g('house_yf'), g('house_dx')
+        self.x0, self.x1 = -self.w / 2 + 0.12, self.w / 2 - 0.12          # inner room bounds
+        self.y0, self.y1 = self.yf + 0.12, self.yf + self.d - 0.12
+        self.yp = self.y1 - 1.15                                           # back-zone partition line
+
+    def pt(self, lx, ly, z):
+        c, s = math.cos(self.rz), math.sin(self.rz)
+        return (self.cx + lx * c - ly * s, self.cy + lx * s + ly * c, z)
+
+
+H1, H2, H3 = HouseRef(1), HouseRef(2), HouseRef(3)
+
+DOOR_KEYS = {}
+
+
+def door_keys(hid, *keys):
+    """keys = (frame, open_deg, interp) - interp applies to the segment that STARTS at that key."""
+    DOOR_KEYS.setdefault(hid, []).extend(keys)
+
+
+# ----------------------------------------------------------------------------
+# CAMERA HELPERS
+# ----------------------------------------------------------------------------
+def get_fcurves(ob):
+    """F-curves of an object's action: works on Blender 4.x and 5.x (layered actions / slots)."""
+    ad = ob.animation_data
+    act = ad.action
+    if hasattr(act, 'fcurves'):
+        return list(act.fcurves)
+    from bpy_extras import anim_utils
+    cb = anim_utils.action_get_channelbag_for_slot(act, ad.action_slot)
+    return list(cb.fcurves) if cb else []
+
+
+def add_noise(ob, strength, scale):
+    """Perlin-style noise on an object's location curves (camera = position wobble, target = aim wobble)."""
+    try:
+        for fc in get_fcurves(ob):
+            if fc.data_path == 'location':
+                nm = fc.modifiers.new('NOISE')
+                nm.strength, nm.scale = strength, scale
+                nm.phase = random.uniform(0, 100)
+    except Exception as e:
+        print('noise skipped:', e)
+
+
+def clamp3(p, box, label):
+    q = (min(max(p[0], box['x'][0]), box['x'][1]),
+         min(max(p[1], box['y'][0]), box['y'][1]),
+         min(max(p[2], box['z'][0]), box['z'][1]))
+    if any(abs(a - b) > 1e-6 for a, b in zip(p, q)):
+        print('  [clamped] %s %s -> %s' % (label, tuple(round(v, 1) for v in p), tuple(round(v, 1) for v in q)))
+    return q
+
+
+def make_shot(name, f0, f1, keys, interp='BEZIER', dof_fstop=None, shake=(0.0, 0.0)):
+    """keys = [(t, cam_xyz, target_xyz, lens_mm), ...], t in 0..1 across the shot.
+    Camera positions are clamped inside CITY_BOUNDS. shake = (camera position noise, aim noise) in metres."""
+    tgt = bpy.data.objects.new(name + '_Target', None)
+    tgt.empty_display_type = 'PLAIN_AXES'
+    tgt.empty_display_size = 1.5
+    RIG.objects.link(tgt)
+
+    cd = bpy.data.cameras.new(name)
+    cd.clip_start, cd.clip_end = 0.05, 1000.0
+    cd.passepartout_alpha = 0.9
+    if dof_fstop:
+        cd.dof.use_dof = True
+        cd.dof.focus_object = tgt
+        cd.dof.aperture_fstop = dof_fstop
+    cam = bpy.data.objects.new(name, cd)
+    RIG.objects.link(cam)
+    con = cam.constraints.new('TRACK_TO')
+    con.target = tgt
+    con.track_axis = 'TRACK_NEGATIVE_Z'
+    con.up_axis = 'UP_Y'
+
+    old = edit_prefs.keyframe_new_interpolation_type
+    edit_prefs.keyframe_new_interpolation_type = interp
+    for t, cpos, tpos, lens in keys:
+        f = int(round(f0 + t * (f1 - f0)))
+        cam.location = clamp3(cpos, CITY_BOUNDS, name + ' camera')
+        cam.keyframe_insert('location', frame=f)
+        tgt.location = clamp3(tpos, TARGET_BOUNDS, name + ' target')
+        tgt.keyframe_insert('location', frame=f)
+        cd.lens = lens
+        cd.keyframe_insert('lens', frame=f)
+    edit_prefs.keyframe_new_interpolation_type = old
+
+    if isinstance(shake, (int, float)):
+        shake = (shake, 0.0)
+    if shake[0] > 0:
+        add_noise(cam, shake[0], 4.0)
+    if shake[1] > 0:
+        add_noise(tgt, shake[1], 6.0)
+
+    mk = scene.timeline_markers.new(name, frame=f0)      # cut to this camera at its first frame
+    mk.camera = cam
+    return cam
+
+
+def apply_door_anim():
+    """Keyframe the ["open_deg"] property of every door used in a shot (stepped / eased per key)."""
+    for hid, keys in DOOR_KEYS.items():
+        ob = bpy.data.objects.get('House_%02d_Door' % hid)
+        if ob is None:
+            print('House_%02d_Door not found - door animation skipped' % hid)
+            continue
+        by_frame = {}
+        for f, v, ip in keys:
+            by_frame[int(f)] = (v, ip)
+        for f in sorted(by_frame):
+            ob['open_deg'] = float(by_frame[f][0])
+            ob.keyframe_insert('["open_deg"]', frame=f)
+        try:
+            for fc in get_fcurves(ob):
+                if fc.data_path == '["open_deg"]':
+                    for kp in fc.keyframe_points:
+                        kp.interpolation = by_frame.get(int(round(kp.co[0])), (0, 'BEZIER'))[1]
+        except Exception as e:
+            print('door interpolation skipped:', e)
+        ob['open_deg'] = DOOR_REST_DEG
+
+
+def orbit(center, radius, z0, z1, a0, a1, steps, look_z, lens0, lens1):
+    """Circular fly-around keys. Angles in degrees: -90 = south of the subject."""
+    out = []
+    for i in range(steps + 1):
+        t = i / steps
+        a = math.radians(a0 + (a1 - a0) * t)
+        out.append((t, (center[0] + radius * math.cos(a), center[1] + radius * math.sin(a), z0 + (z1 - z0) * t),
+                    (center[0], center[1], look_z), lens0 + (lens1 - lens0) * t))
+    return out
+
+
+def ots_keys(A, B, back0=1.15, back1=0.75, side=0.22, lens0=40, lens1=50):
+    """Over-the-shoulder: camera behind person A (side > 0 = over A's right shoulder), looking at B's face."""
+    ha = math.radians(A['heading'])
+    f = (-math.sin(ha), math.cos(ha))
+    r = (f[1], -f[0])
+    tgt = (B['pos'][0], B['pos'][1], B['pos'][2] + 0.90 * B['scale'])
+    keys = []
+    for t, back, lens in ((0.0, back0, lens0), (1.0, back1, lens1)):
+        cam = (A['pos'][0] - f[0] * back + r[0] * side,
+               A['pos'][1] - f[1] * back + r[1] * side,
+               A['pos'][2] + 0.98 * A['scale'])
+        keys.append((t, cam, tgt, lens))
+    return keys
+
+
+def tour_keys(stops, move=TOUR_MOVE, hold=TOUR_HOLD):
+    """One continuous take: whip to a prop, rest (with a small push-in), whip to the next."""
+    keys, f = [], 0
+    total = hold + (len(stops) - 1) * (move + hold)
+    for _label, p, off, lens in stops:
+        cam = (p[0] + off[0], p[1] + off[1], p[2] + off[2])
+        push = tuple(c + (q - c) * 0.07 for c, q in zip(cam, p))
+        keys.append((f / total, cam, p, lens))
+        keys.append(((f + hold) / total, push, p, lens))
+        f += hold + move
+    return keys, total
+
+
+# ----------------------------------------------------------------------------
+# SHOTS  (frames are assigned one after the other)
+# ----------------------------------------------------------------------------
+cursor = 1
+LOG = []
+
+
+def nxt(n):
+    global cursor
+    f0, f1 = cursor, cursor + n - 1
+    cursor = f1 + 1
+    return f0, f1
+
+
+# 01  SWOOP / DRONE DIVE
+f0, f1 = nxt(45)
+make_shot('Shot_01_Drone_Dive', f0, f1, [
+    (0.00, (50, 28, 55), (50, 38, 0), 14),
+    (0.55, (32, 25, 16), (24, 42, 1), 16),
+    (1.00, (19.9, 26.5, 1.4), (19.2, 45, 1.4), 18),
+], interp='BEZIER')
+LOG.append(('Drone dive-in (1.5 s)', f0, f1))
+
+# 02  SLOW ESTABLISHING ORBIT
+f0, f1 = nxt(90)
+make_shot('Shot_02_Slow_Orbit', f0, f1, orbit((48, 47, 0), 18, 7, 6, -110, -80, 10, 1.5, 32, 32),
+          interp='LINEAR')
+LOG.append(('Slow establishing orbit (30 deg)', f0, f1))
+
+# 03  THIRD-PERSON FOLLOW
+f0, f1 = nxt(90)
+KAI0, KAI1 = (21.15, 30.0, 0.0), (21.15, 36.6, 0.0)
+build_walker('kai', KAI0, KAI1, f0, f1, (0.90, 0.68, 0.52), (0.12, 0.08, 0.05), (0.85, 0.20, 0.20), (0.18, 0.22, 0.35))
+make_shot('Shot_03_Follow_Kai', f0, f1, [
+    (0.0, (21.4, KAI0[1] - 1.7, 1.1), (21.15, KAI0[1], 0.95), 28),
+    (1.0, (21.4, KAI1[1] - 1.7, 1.1), (21.15, KAI1[1], 0.95), 28),
+], interp='LINEAR', shake=(0.012, 0.0))
+LOG.append(('Third-person follow (walking)', f0, f1))
+
+# 04  FIRST-PERSON POV
+f0, f1 = nxt(54)
+fpv = []
+for i, look_dx in enumerate((0.0, -5.0, 4.0, -3.0, 0.0)):
+    t = i / 4
+    y = 37.0 + 6.4 * t
+    fpv.append((t, (21.15, y, 0.98), (21.15 + look_dx, y + 12.0, 1.0), 24))
+make_shot('Shot_04_FPV_Handheld', f0, f1, fpv, interp='BEZIER', shake=(0.025, 0.45))
+LOG.append(('First-person POV + handheld', f0, f1))
+
+# 05  LATERAL TRACKING / PARALLAX
+f0, f1 = nxt(60)
+ZOE0, ZOE1 = (32.5, 8.05, 0.0), (38.2, 8.05, 0.0)
+build_walker('zoe', ZOE0, ZOE1, f0, f1, (0.96, 0.78, 0.66), (0.20, 0.10, 0.06), (0.30, 0.65, 0.40), (0.25, 0.25, 0.30))
+make_shot('Shot_05_Lateral_Track_Zoe', f0, f1, [
+    (0.0, (ZOE0[0], 3.4, 1.6), (ZOE0[0], ZOE0[1], 0.95), 35),
+    (1.0, (ZOE1[0], 3.4, 1.6), (ZOE1[0], ZOE1[1], 0.95), 35),
+], interp='LINEAR')
+LOG.append(('Lateral tracking / parallax slide', f0, f1))
+
+# 06-09  OVER-THE-SHOULDER conversations (shallow depth of field)
+f0, f1 = nxt(42)
+make_shot('Shot_06_OTS_Bank_Mia_to_Leo', f0, f1, ots_keys(PEOPLE['mia'], PEOPLE['leo']),
+          interp='BEZIER', dof_fstop=2.8)
+LOG.append(('OTS bank (Mia->Leo)', f0, f1))
+f0, f1 = nxt(36)
+make_shot('Shot_07_OTS_Bank_Leo_to_Mia', f0, f1, ots_keys(PEOPLE['leo'], PEOPLE['mia'], side=-0.22),
+          interp='BEZIER', dof_fstop=2.8)
+LOG.append(('OTS bank reverse', f0, f1))
+f0, f1 = nxt(42)
+make_shot('Shot_08_OTS_Hospital', f0, f1,
+          ots_keys(PEOPLE['nurse'], PEOPLE['patient'], back0=1.2, back1=0.8, lens0=38, lens1=48),
+          interp='BEZIER', dof_fstop=2.8)
+LOG.append(('OTS hospital', f0, f1))
+f0, f1 = nxt(42)
+make_shot('Shot_09_OTS_Shop', f0, f1, ots_keys(PEOPLE['sam'], PEOPLE['ana']), interp='BEZIER', dof_fstop=2.8)
+LOG.append(('OTS shop', f0, f1))
+
+# 10  PROP-TO-PROP TOUR
+PROP_TOUR = [
+    ('bank coin sign',    (31.0, 15.2, 10.4), (-3.0, -7.0, 1.0), 38),
+    ('armoured truck',    (47.0, 15.7, 0.8),  (-3.5, -5.5, 3.0), 38),
+    ('solar panels',      (62.6, 14.6, 1.6),  (-6.0, -8.0, 3.5), 34),
+    ('police sign',       (81.5, 8.9, 4.0),   (-3.0, -4.0, 1.6), 36),
+    ('hotel sign',        (84.1, 17.7, 14.3), (-6.0, -9.0, 1.0), 34),
+    ('yard tanks',        (66.6, 31.7, 1.8),  (-6.0, -5.5, 2.0), 36),
+    ('burger sign',       (73.6, 50.0, 5.1),  (-5.0, -5.0, 1.5), 36),
+    ('hospital helipad',  (35.0, 56.5, 7.3),  (6.0, -9.0, 5.0),  34),
+    ('basketball hoop',   (29.0, 37.0, 3.0),  (6.0, -6.0, 1.8),  38),
+]
+keys, total = tour_keys(PROP_TOUR)
+f0, f1 = nxt(total + 1)
+make_shot('Shot_10_Prop_to_Prop_Tour', f0, f1, keys, interp='BEZIER')
+LOG.append(('Prop-to-prop tour (%d props)' % len(PROP_TOUR), f0, f1))
+
+# 11  DOLLHOUSE: roofs of houses 1 + 2 vanish, push in over the furnished interiors
+f0, f1 = nxt(45)
+DOLL = (f0, f1)
+make_shot('Shot_11_Dollhouse', f0, f1, [
+    (0.0, (27, 33.2, 15), (12.25, 33.2, 0.8), 32),
+    (1.0, (17.5, 33.2, 4.4), (12.25, 33.2, 0.7), 26),
+], interp='BEZIER', dof_fstop=2.8)
+LOG.append(('Dollhouse', f0, f1))
+
+# ---- DOORS, WINDOWS & INTERIORS (houses 1-3) ---------------------------------------------------------------
+# 12  DOOR APPROACH (house 1): camera glides from the sidewalk through the fence gate toward the closed front
+#     door; the door holds shut, then swings OPEN toward the camera.
+f0, f1 = nxt(60)
+H = H1
+make_shot('Shot_12_Door_Approach_Open', f0, f1, [
+    (0.0, H.pt(H.dx, -5.0, 1.25), H.pt(H.dx, H.yf, 1.05), 30),
+    (1.0, H.pt(H.dx, H.yf - 0.85, 1.10), H.pt(H.dx, H.yf, 1.00), 26),
+], interp='BEZIER', shake=(0.008, 0.0))
+door_keys(1, (f0 - 1, DOOR_REST_DEG, 'CONSTANT'), (f0, 0.0, 'CONSTANT'), (f0 + 18, 0.0, 'BEZIER'),
+          (f0 + 38, DOOR_REST_DEG, 'CONSTANT'))
+LOG.append(('Door approach + door swings open (house 1)', f0, f1))
+
+# 13  WALK-IN POV (house 1): through the open door, over the living room, through the interior doorway,
+#     ending on the bedroom. Eye level, light handheld wobble.
+f0, f1 = nxt(84)
+H = H1
+bed = H.pt(H.x0 + 0.46, H.y1 - 0.5, 0.75)
+make_shot('Shot_13_WalkIn_POV_House1', f0, f1, [
+    (0.00, H.pt(H.dx, H.yf - 0.85, 1.10),        H.pt(H.dx, H.y0 + 1.5, 1.00),          24),
+    (0.22, H.pt(H.dx, H.yf - 0.15, 1.15),        H.pt(H.dx + 0.2, H.y0 + 1.6, 1.00),    24),
+    (0.42, H.pt(H.dx + 0.15, H.y0 + 0.45, 1.15), H.pt(-0.02, H.yp + 0.6, 0.95),         24),
+    (0.68, H.pt(-0.02, H.yp - 0.08, 1.15),       H.pt(-0.70, H.y1 - 0.4, 0.80),         23),
+    (1.00, H.pt(-0.02, H.yp + 0.45, 1.20),       bed,                                    22),
+], interp='BEZIER', shake=(0.015, 0.12))
+LOG.append(('Walk-in POV through house 1', f0, f1))
+
+# 14  WINDOW PUSH-IN (house 3): from the sidewalk, over the flower bed, THROUGH the glass of the front window
+#     (upper-right pane, clear of the mullions) and into the living room, settling on the sofa and TV.
+f0, f1 = nxt(54)
+H = H3
+sofa = H.pt(H.x1 - 1.53, H.yp - 0.26, 0.85)
+make_shot('Shot_14_Window_PushIn_House3', f0, f1, [
+    (0.00, H.pt(0.30, -3.9, 1.75),               H.pt(0.75, H.yf, 1.40),               32),
+    (0.40, H.pt(0.82, H.yf - 0.35, 1.66),        H.pt(0.10, H.y0 + 1.6, 1.00),         30),
+    (0.55, H.pt(0.85, H.yf + 0.06, 1.65),        H.pt(-0.10, H.y0 + 1.5, 0.95),        28),
+    (1.00, H.pt(0.80, H.y0 + 1.10, 1.45),        sofa,                                  26),
+], interp='BEZIER', shake=(0.008, 0.0))
+LOG.append(('Window push-in through glass (house 3)', f0, f1))
+
+# 15  DOOR REVEAL FROM INSIDE (house 2): camera inside facing the CLOSED front door; the door swings open to
+#     the street, the camera pushes toward the doorway and the view tilts out across the road.
+f0, f1 = nxt(66)
+H = H2
+make_shot('Shot_15_Door_Reveal_Inside_House2', f0, f1, [
+    (0.00, H.pt(0.70, H.y0 + 1.20, 1.10), H.pt(H.dx, H.yf + 0.06, 1.05),  28),
+    (0.45, H.pt(0.70, H.y0 + 0.70, 1.12), H.pt(H.dx, H.yf + 0.06, 1.05),  26),
+    (0.85, H.pt(0.70, H.y0 + 0.40, 1.15), H.pt(H.dx, H.yf - 6.0, 1.20),   24),
+    (1.00, H.pt(0.70, H.y0 + 0.35, 1.15), H.pt(H.dx, H.yf - 9.0, 1.30),   24),
+], interp='BEZIER', shake=(0.006, 0.0))
+door_keys(2, (f0 - 1, DOOR_REST_DEG, 'CONSTANT'), (f0, 0.0, 'CONSTANT'), (f0 + 16, 0.0, 'BEZIER'),
+          (f0 + 36, DOOR_REST_DEG, 'CONSTANT'))
+LOG.append(('Door reveal from inside (house 2)', f0, f1))
+
+# ---- TWIST & TENSION: Noah (east sidewalk) notices the tall dark figure across the street -----------------
+NOAH, STR = PEOPLE['noah'], PEOPLE['stranger']
+NOAH_FACE = (NOAH['pos'][0], NOAH['pos'][1], 0.90 * NOAH['scale'])
+STR_HEAD = (STR['pos'][0], STR['pos'][1], 2.0)
+
+# 16  DOLLY ZOOM: camera pulls back while the lens goes 28 -> 85 mm (Noah's face keeps the same size)
+f0, f1 = nxt(45)
+d0, l0, l1 = 0.85, 28.0, 85.0
+d1 = d0 * l1 / l0
+make_shot('Shot_16_Dolly_Zoom_Noah', f0, f1, [
+    (0.0, (NOAH_FACE[0] - d0, NOAH_FACE[1], NOAH_FACE[2]), NOAH_FACE, l0),
+    (1.0, (NOAH_FACE[0] - d1, NOAH_FACE[1], NOAH_FACE[2]), NOAH_FACE, l1),
+], interp='LINEAR')
+LOG.append(('Dolly zoom (28->85 mm)', f0, f1))
+
+# 17  FAST WHIP-PAN: hold on Noah's shocked face, snap to the danger in 6 frames (0.2 s), hold
+f0, f1 = nxt(36)
+span = f1 - f0
+hold_a, snap = 14, WHIP_FRAMES
+CAM_W = (19.0, 49.0, 1.2)
+make_shot('Shot_17_Whip_Pan', f0, f1, [
+    (0.0, CAM_W, NOAH_FACE, 30),
+    (hold_a / span, CAM_W, NOAH_FACE, 30),
+    ((hold_a + snap) / span, CAM_W, STR_HEAD, 30),
+    (1.0, CAM_W, STR_HEAD, 30),
+], interp='LINEAR')
+LOG.append(('Fast whip-pan (6 frames)', f0, f1))
+
+# 18  LOW-ANGLE LOOMING TILT: figure
+f0, f1 = nxt(45)
+make_shot('Shot_18_Loom_Stranger', f0, f1, [
+    (0.00, (19.0, 51.3, 0.75), (16.9, 51.3, 0.15), 20),
+    (0.25, (18.9, 51.3, 0.72), (16.9, 51.3, 0.15), 20),
+    (0.80, (18.4, 51.3, 0.70), (16.9, 51.3, 2.4), 18),
+    (1.00, (18.2, 51.3, 0.70), (16.9, 51.3, 6.0), 18),
+], interp='BEZIER')
+LOG.append(('Low-angle tilt: figure', f0, f1))
+
+# 19  LOW-ANGLE LOOMING TILT: wind turbine
+f0, f1 = nxt(36)
+make_shot('Shot_19_Loom_Turbine', f0, f1, [
+    (0.0, (7.8, 23.0, 0.75), (1.5, 24.5, 0.5), 18),
+    (0.2, (7.8, 23.0, 0.75), (1.5, 24.5, 0.5), 18),
+    (0.7, (7.6, 23.0, 0.75), (2.8, 24.5, 11.2), 18),
+    (1.0, (7.4, 23.0, 0.75), (2.8, 24.5, 17.0), 20),
+], interp='BEZIER')
+LOG.append(('Low-angle tilt: turbine', f0, f1))
+
+# 20  REVEAL: start beside a turbine hub, rise and fly across the town to the south-east corner
+f0, f1 = nxt(48)
+make_shot('Shot_20_Reveal', f0, f1, [
+    (0.0, (8.5, 17, 3.5), (2.8, 17, 11.2), 22),
+    (1.0, (90, 6, 28), (50, 35, 0), 26),
+], interp='BEZIER')
+LOG.append(('Reveal', f0, f1))
+
+scene.frame_end = cursor - 1
+
+# ----------------------------------------------------------------------------
+# DOOR ANIMATION  (Shot_12 + Shot_15)
+# ----------------------------------------------------------------------------
+apply_door_anim()
+
+# ----------------------------------------------------------------------------
+# DOLLHOUSE CUTAWAY: hide House_01_Top / House_02_Top only during the dollhouse shot
+# ----------------------------------------------------------------------------
+for hid in (1, 2):
+    top = bpy.data.objects.get('House_%02d_Top' % hid)
+    if top is None:
+        print('House_%02d_Top not found - run the diorama script first' % hid)
+        continue
+    for frame, hidden in ((1, False), (DOLL[0], True), (DOLL[1] + 1, False)):
+        top.hide_viewport = top.hide_render = hidden
+        top.keyframe_insert('hide_viewport', frame=frame)
+        top.keyframe_insert('hide_render', frame=frame)
+
+# ----------------------------------------------------------------------------
+# FINISH
+# ----------------------------------------------------------------------------
+first = scene.timeline_markers[0].camera if scene.timeline_markers else None
+if first:
+    scene.camera = first
+scene.frame_set(1)
+for area in (bpy.context.screen.areas if bpy.context.screen else []):
+    if area.type == 'VIEW_3D':
+        for sp in area.spaces:
+            if sp.type == 'VIEW_3D':
+                sp.region_3d.view_perspective = 'CAMERA'
+
+print('Shorts rig v4 ready: %d shots, %d frames (%.1f s @ 30 fps)' % (len(LOG), scene.frame_end, scene.frame_end / 30))
+for n, a, b in LOG:
+    print('  f%03d-%03d  %s' % (a, b, n))
